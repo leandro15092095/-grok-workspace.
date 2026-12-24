@@ -1,130 +1,90 @@
 #!/usr/bin/env node
 /**
- * Run a command with `.grok/app-env.json` merged into its environment.
+ * Deploy-time database migrator (node-postgres, `pg`).
  *
- * `dev`, `build` and `preview` all route through this wrapper, so the dev
- * server, the built bundle and the preview server can never disagree about
- * `VITE_AUTH_ENABLED` — a divergence that only shows up as a built-output
- * mismatch long after the fact. Anything that starts Vite directly bypasses it.
+ * Runs during `npm run build` — on every Vercel deploy — applying pending files
+ * in ../migrations to DATABASE_URL. Each file is applied in one transaction and
+ * recorded in a `_migrations` table, so it runs once and is safe to re-run.
  *
- * Only `VITE_`-prefixed keys are honored: the file is a build flag carrier, not
- * a secret store, and only `VITE_` vars reach the browser anyway. A real
- * `process.env` entry always wins, so an explicit override still works.
+ * The read is non-recursive, so the opt-in auth schema under migrations/auth/
+ * is not applied to an app that never asked for sign-in.
  *
- * That precedence also means the file governs this workspace only. A deployed
- * build runs with the provider's project env, where the deployer sets
- * `VITE_AUTH_ENABLED` itself (today unconditionally `"true"`), so the deployed
- * flag is the platform's, not this file's.
- *
- * Vite picks the values up because `loadEnv` prefix-matches entries already in
- * `process.env`, which is why the merge has to happen before Vite starts.
+ * No DATABASE_URL (local / preview builds) -> skip; the PGLite fallback applies
+ * the same files at startup instead (see src/lib/db.ts).
  */
-import { spawn } from "node:child_process";
-import { readFileSync, realpathSync } from "node:fs";
-import { constants as osConstants } from "node:os";
-import { dirname, join } from "node:path";
+import { readdir, readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
+import { dirname, join } from "node:path";
+import pg from "pg";
+import { pendingMigrations } from "./migration-plan.mjs";
 
-export const APP_ENV_REL_PATH = ".grok/app-env.json";
+const databaseUrl = process.env.DATABASE_URL;
+if (!databaseUrl) {
+  console.log(
+    "[migrate] DATABASE_URL not set — skipping (the PGLite fallback migrates itself).",
+  );
+  process.exit(0);
+}
 
-const VITE_PREFIX = "VITE_";
+const migrationsDir = join(dirname(fileURLToPath(import.meta.url)), "..", "migrations");
 
-/**
- * Parse an app-env document, keeping only `VITE_`-prefixed string entries.
- * Anything unparseable is an empty environment — a workspace without the file
- * must behave exactly like today (auth on, no overrides).
- */
-export function parseAppEnv(text) {
-  let parsed;
+async function main() {
+  let entries;
   try {
-    parsed = JSON.parse(text);
+    entries = await readdir(migrationsDir);
   } catch {
-    return {};
+    console.log("[migrate] no migrations/ directory — nothing to do.");
+    return;
   }
-  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-  const env = {};
-  for (const [key, value] of Object.entries(parsed)) {
-    if (!key.startsWith(VITE_PREFIX)) continue;
-    if (typeof value !== "string") continue;
-    env[key] = value;
+  // An app with no schema of its own must not pay for a database connection.
+  if (pendingMigrations(entries, []).length === 0) {
+    console.log("[migrate] no migrations — nothing to do.");
+    return;
   }
-  return env;
-}
 
-/** The app env recorded under `root`, or `{}` when the file is absent. */
-export function readAppEnv(root) {
+  const pool = new pg.Pool({ connectionString: databaseUrl, max: 1 });
+  const client = await pool.connect();
   try {
-    return parseAppEnv(readFileSync(join(root, APP_ENV_REL_PATH), "utf8"));
-  } catch {
-    return {};
+    await client.query(
+      "CREATE TABLE IF NOT EXISTS _migrations (name TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT now())",
+    );
+    const applied = (await client.query("SELECT name FROM _migrations")).rows.map(
+      (r) => r.name,
+    );
+
+    let count = 0;
+    for (const { name } of pendingMigrations(entries, applied)) {
+      const text = await readFile(join(migrationsDir, name), "utf8");
+      try {
+        await client.query("BEGIN");
+        // pg's simple-query protocol runs a whole multi-statement file at once.
+        await client.query(text);
+        await client.query("INSERT INTO _migrations (name) VALUES ($1)", [name]);
+        await client.query("COMMIT");
+      } catch (err) {
+        console.error(`[migrate] error applying ${name}`);
+        try {
+          await client.query("ROLLBACK");
+        } catch {
+          // ROLLBACK fails when the connection died — keep the original error.
+        }
+        throw err;
+      }
+      console.log(`[migrate] applied ${name}`);
+      count += 1;
+    }
+    console.log(count ? `[migrate] done — ${count} migration(s) applied.` : "[migrate] up to date.");
+  } finally {
+    client.release();
+    await pool.end();
   }
 }
 
-/** File values under the process environment: an explicit override wins. */
-export function mergeAppEnv(appEnv, processEnv) {
-  return { ...appEnv, ...processEnv };
-}
-
-/**
- * Translate a child's `exit` `(code, signal)` into this process's exit status.
- *
- * Do not re-raise the signal with `process.kill(process.pid, signal)`: under
- * qemu-user (amd64 image builds on an arm host) a self-directed signal is
- * routinely delivered as SIGSEGV to the wrong process, which takes down the
- * test worker and fails the image build. `128 + signo` is what a shell reports
- * for a signal-killed command, so a cancelled `vite build` is still a failure.
- */
-export function exitStatusFromChild(code, signal) {
-  if (signal) {
-    const signo = osConstants.signals[signal];
-    return 128 + (typeof signo === "number" ? signo : 1);
+main().catch((err) => {
+  console.error("[migrate] failed:", err?.message || err);
+  // pg errors carry the context needed to debug a bad SQL file.
+  for (const key of ["code", "detail", "hint", "position", "where"]) {
+    if (err?.[key] != null) console.error(`[migrate]   ${key}: ${err[key]}`);
   }
-  return code ?? 1;
-}
-
-/** The workspace root (this file lives in `<root>/scripts/`). */
-export function projectRoot() {
-  return dirname(dirname(fileURLToPath(import.meta.url)));
-}
-
-/**
- * Whether `moduleUrl` is the script node was asked to run.
- *
- * Both sides are resolved through symlinks: node realpaths `import.meta.url`
- * but leaves `process.argv[1]` as typed, so comparing them raw makes a CLI
- * launched through a symlinked path (`/tmp` on macOS) a silent no-op.
- */
-export function isMainModule(moduleUrl) {
-  const entry = process.argv[1];
-  if (!entry) return false;
-  try {
-    return realpathSync(entry) === fileURLToPath(moduleUrl);
-  } catch {
-    return false;
-  }
-}
-
-function main(argv) {
-  const [command, ...args] = argv;
-  if (!command) {
-    console.error("usage: node scripts/with-app-env.mjs <command> [args…]");
-    process.exit(2);
-  }
-  const env = mergeAppEnv(readAppEnv(projectRoot()), process.env);
-  const child = spawn(command, args, { stdio: "inherit", env });
-  // The dev server is long-running and is stopped by signalling this wrapper.
-  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
-    process.on(signal, () => child.kill(signal));
-  }
-  child.on("error", (err) => {
-    console.error(`[with-app-env] failed to run ${command}:`, err?.message || err);
-    process.exit(127);
-  });
-  child.on("exit", (code, signal) => {
-    process.exit(exitStatusFromChild(code, signal));
-  });
-}
-
-if (isMainModule(import.meta.url)) {
-  main(process.argv.slice(2));
-}
+  process.exit(1);
+});
